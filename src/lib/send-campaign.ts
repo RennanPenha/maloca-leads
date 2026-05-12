@@ -148,7 +148,7 @@ ${bodyHtml}
   }
 }
 
-export async function sendCampaignBatch(campaignId: string) {
+export async function sendCampaignBatch(campaignId: string, force = false) {
   const supabase = createServiceClient()
 
   const { data: campaign, error: campError } = await supabase
@@ -158,7 +158,7 @@ export async function sendCampaignBatch(campaignId: string) {
     .single()
 
   if (campError || !campaign) return { error: 'Campaign not found' }
-  if (campaign.status !== 'running') return { error: 'Campaign is not running' }
+  if (!force && campaign.status !== 'running') return { error: 'Campaign is not running' }
 
   const todayStart = new Date()
   todayStart.setHours(0, 0, 0, 0)
@@ -278,7 +278,7 @@ ${bodyHtml}
     .eq('campaign_id', campaignId)
     .eq('status', 'pending')
 
-  if ((remaining ?? 0) === 0) {
+  if (!force && (remaining ?? 0) === 0) {
     updatePayload.status = 'finished'
     updatePayload.finished_at = new Date().toISOString()
   }

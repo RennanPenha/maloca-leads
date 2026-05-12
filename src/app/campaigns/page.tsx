@@ -55,12 +55,42 @@ const STATUS_BADGE: Record<string, string> = {
   error:    "bg-red-100 text-red-700 border-red-200 dark:bg-red-900/40 dark:text-red-400 dark:border-red-800",
 };
 
-const REC_STATUS: Record<string, { label: string; icon: React.ReactNode; cls: string }> = {
-  sent:     { label: "Enviado",   icon: <CheckCircle2 className="h-3 w-3" />, cls: "text-emerald-600 dark:text-emerald-400" },
-  error:    { label: "Erro",      icon: <AlertCircle  className="h-3 w-3" />, cls: "text-red-500 dark:text-red-400" },
-  pending:  { label: "Pendente",  icon: <Clock        className="h-3 w-3" />, cls: "text-stone-500 dark:text-stone-400" },
-  canceled: { label: "Cancelado", icon: <Ban          className="h-3 w-3" />, cls: "text-stone-400 dark:text-stone-500" },
+const REC_STATUS: Record<string, { label: string; icon: React.ReactNode; cls: string; pill: string }> = {
+  sent:     { label: "Enviado",   icon: <CheckCircle2 className="h-3 w-3" />, cls: "text-emerald-600 dark:text-emerald-400", pill: "bg-emerald-100 text-emerald-700 border border-emerald-200 dark:bg-emerald-900/40 dark:text-emerald-400 dark:border-emerald-800" },
+  error:    { label: "Erro",      icon: <AlertCircle  className="h-3 w-3" />, cls: "text-red-500 dark:text-red-400",         pill: "bg-red-100 text-red-700 border border-red-200 dark:bg-red-900/40 dark:text-red-400 dark:border-red-800" },
+  pending:  { label: "Pendente",  icon: <Clock        className="h-3 w-3" />, cls: "text-stone-500 dark:text-stone-400",     pill: "bg-stone-100 text-stone-600 border border-stone-200 dark:bg-stone-800/50 dark:text-stone-300 dark:border-stone-700" },
+  canceled: { label: "Cancelado", icon: <Ban          className="h-3 w-3" />, cls: "text-stone-400 dark:text-stone-500",     pill: "bg-stone-50 text-stone-500 border border-stone-200 dark:bg-stone-800/30 dark:text-stone-500 dark:border-stone-700" },
 };
+
+function estimateSendTime(pendingIndex: number, camp: Campaign, allRec: Recipient[]): Date {
+  const now = new Date();
+  const todayStart = new Date(now); todayStart.setHours(0, 0, 0, 0);
+  const sentToday = allRec.filter(r => r.status === "sent" && r.sent_at && new Date(r.sent_at) >= todayStart).length;
+  const lastSent = [...allRec].filter(r => r.status === "sent" && r.sent_at).sort((a, b) => new Date(b.sent_at!).getTime() - new Date(a.sent_at!).getTime())[0];
+  const base = lastSent?.sent_at ? new Date(lastSent.sent_at) : now;
+  const delay = Math.max(camp.delay_seconds ?? 60, 1) * 1000;
+  const remainingToday = Math.max(0, (camp.daily_limit ?? 1) - sentToday);
+
+  if (pendingIndex < remainingToday) {
+    return new Date(base.getTime() + (pendingIndex + 1) * delay);
+  }
+  const overflow = pendingIndex - remainingToday;
+  const daysAhead = Math.floor(overflow / (camp.daily_limit ?? 1)) + 1;
+  const posInDay = overflow % (camp.daily_limit ?? 1);
+  const targetDay = new Date(todayStart);
+  targetDay.setDate(targetDay.getDate() + daysAhead);
+  targetDay.setHours(base.getHours(), base.getMinutes(), 0, 0);
+  return new Date(targetDay.getTime() + posInDay * delay);
+}
+
+function formatEstimate(date: Date): string {
+  const now = new Date();
+  const tomorrow = new Date(now); tomorrow.setDate(tomorrow.getDate() + 1);
+  const time = date.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  if (date.toDateString() === now.toDateString()) return `Hoje ~${time}`;
+  if (date.toDateString() === tomorrow.toDateString()) return `Amanhã ~${time}`;
+  return `${date.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })} ~${time}`;
+}
 
 const btnGold: React.CSSProperties = {
   background: "linear-gradient(135deg, oklch(0.84 0.19 82), oklch(0.70 0.18 66))",
@@ -120,6 +150,16 @@ export default function CampaignsPage() {
     }
   }, []);
 
+  const refreshRecipients = useCallback(async (campId: string) => {
+    try {
+      const res = await fetch(`/api/campaigns/${campId}`);
+      if (res.ok) {
+        const data = await res.json();
+        setRecipients((p) => ({ ...p, [campId]: data }));
+      }
+    } catch { /* silently ignore */ }
+  }, []);
+
   useEffect(() => { fetchCampaigns(); }, [fetchCampaigns]);
 
   const toggleDetails = async (id: string) => {
@@ -153,7 +193,7 @@ export default function CampaignsPage() {
     try {
       await patchStatus(id, "finished", { finished_at: new Date().toISOString() });
       toast.success("Campanha encerrada.");
-      setRecipients((p) => { const c = { ...p }; delete c[id]; return c; });
+      await refreshRecipients(id);
     } catch { toast.error("Erro ao encerrar campanha"); }
   };
 
@@ -166,12 +206,33 @@ export default function CampaignsPage() {
       const result = await res.json();
       if (!res.ok) throw new Error(result.error ?? "Erro no envio");
       toast.success(`Concluído: ${result.sent} enviados, ${result.errors} erros`);
-      setRecipients((p) => { const c = { ...p }; delete c[id]; return c; });
+      await refreshRecipients(id);
       fetchCampaigns();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Erro desconhecido");
     } finally {
       setSending((p) => { const s = new Set(p); s.delete(id); return s; });
+    }
+  };
+
+  const forceAllPending = async (campId: string) => {
+    setSending((p) => new Set(p).add(campId));
+    try {
+      toast.info("Reenviando pendentes…");
+      const res = await fetch(`/api/campaigns/${campId}/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error ?? "Erro no reenvio");
+      toast.success(`Concluído: ${result.sent} enviados, ${result.errors} erros`);
+      await refreshRecipients(campId);
+      fetchCampaigns();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Erro ao reenviar");
+    } finally {
+      setSending((p) => { const s = new Set(p); s.delete(campId); return s; });
     }
   };
 
@@ -362,7 +423,7 @@ export default function CampaignsPage() {
                         <div className="flex items-center justify-end gap-1">
 
                           {/* Ver destinatários */}
-                          {camp.total_recipients > 0 && (
+                          {(camp.total_recipients > 0 || camp.sent_count > 0 || camp.status !== "draft") && (
                             <Button
                               variant="ghost" size="icon"
                               className={`h-8 w-8 ${isExpanded ? "text-amber-600 bg-amber-50 dark:bg-amber-950/30" : "text-muted-foreground hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/30"}`}
@@ -463,62 +524,112 @@ export default function CampaignsPage() {
                       <TableRow>
                         <TableCell colSpan={5} className="p-0">
                           <div className="bg-muted/20 dark:bg-muted/10 border-t border-border/40 px-6 py-4">
-                            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
-                              Destinatários · {campRec.length} total
-                            </p>
+                            <div className="flex items-center justify-between mb-4">
+                              <div className="flex items-center gap-3 flex-wrap">
+                                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">
+                                  Destinatários
+                                </p>
+                                <div className="flex items-center gap-2">
+                                  {campRec.filter(r => r.status === "sent").length > 0 && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700 border border-emerald-200 dark:bg-emerald-900/40 dark:text-emerald-400 dark:border-emerald-800">
+                                      <CheckCircle2 className="h-2.5 w-2.5" /> {campRec.filter(r => r.status === "sent").length} enviados
+                                    </span>
+                                  )}
+                                  {campRec.filter(r => r.status === "pending").length > 0 && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-stone-100 text-stone-600 border border-stone-200 dark:bg-stone-800/50 dark:text-stone-300 dark:border-stone-700">
+                                      <Clock className="h-2.5 w-2.5" /> {campRec.filter(r => r.status === "pending").length} pendentes
+                                    </span>
+                                  )}
+                                  {campRec.filter(r => r.status === "error").length > 0 && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-700 border border-red-200 dark:bg-red-900/40 dark:text-red-400 dark:border-red-800">
+                                      <AlertCircle className="h-2.5 w-2.5" /> {campRec.filter(r => r.status === "error").length} erros
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              {campRec.some(r => r.status === "pending" || r.status === "error") && camp.status !== "running" && (
+                                <Button
+                                  size="sm"
+                                  className="h-7 gap-1.5 text-xs transition-all hover:scale-[1.02] active:scale-[0.98]"
+                                  style={btnGold}
+                                  onClick={() => forceAllPending(camp.id)}
+                                  disabled={sending.has(camp.id)}
+                                >
+                                  {sending.has(camp.id)
+                                    ? <Loader2 className="h-3 w-3 animate-spin" />
+                                    : <SendHorizontal className="h-3 w-3" />}
+                                  Reenviar pendentes
+                                </Button>
+                              )}
+                            </div>
                             {loadingRec.has(camp.id) ? (
-                              <div className="flex items-center gap-2 text-sm text-muted-foreground py-2">
-                                <Loader2 className="h-4 w-4 animate-spin" /> Carregando…
+                              <div className="flex items-center gap-2 text-sm text-muted-foreground py-4">
+                                <Loader2 className="h-4 w-4 animate-spin text-amber-500" /> Carregando destinatários…
                               </div>
                             ) : campRec.length === 0 ? (
-                              <p className="text-sm text-muted-foreground">Nenhum destinatário encontrado.</p>
+                              <p className="text-sm text-muted-foreground py-2">Nenhum destinatário encontrado.</p>
                             ) : (
-                              <div className="space-y-1 max-h-72 overflow-y-auto pr-2">
-                                {campRec.map((r) => {
+                              <div className="max-h-80 overflow-y-auto -mx-2 px-2 space-y-0.5">
+                                {(() => { let pendingCounter = 0; return campRec.map((r) => {
                                   const st = REC_STATUS[r.status] ?? REC_STATUS.pending;
                                   const canForce = r.status === "pending" || r.status === "error";
                                   const isSendingThis = sendingRec.has(r.id);
+                                  const myPendingIdx = r.status === "pending" ? pendingCounter++ : -1;
+                                  const estimated = r.status === "pending" ? estimateSendTime(myPendingIdx, camp, campRec) : null;
                                   return (
-                                    <div key={r.id} className="grid grid-cols-[90px_1fr_1fr_auto_28px] items-center gap-3 text-sm py-1.5 border-b border-border/20 last:border-0">
-                                      <span className={`flex items-center gap-1 text-xs font-medium ${st.cls}`}>
+                                    <div key={r.id} className="group flex items-center gap-3 px-3 py-2.5 rounded-lg hover:bg-muted/50 transition-colors">
+                                      {/* Status pill */}
+                                      <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold whitespace-nowrap min-w-[88px] justify-center ${st.pill}`}>
                                         {st.icon} {st.label}
                                       </span>
-                                      <span className="font-medium text-foreground truncate">
+
+                                      {/* Name */}
+                                      <span className="font-medium text-sm w-32 shrink-0 truncate text-foreground">
                                         {r.leads?.contact_name ?? "—"}
                                       </span>
-                                      <span className="text-muted-foreground truncate text-xs">
+
+                                      {/* Email */}
+                                      <span className="text-muted-foreground text-xs flex-1 min-w-0 truncate">
                                         {r.leads?.email}
                                       </span>
-                                      <span className="text-xs text-right whitespace-nowrap">
-                                        {r.error_message ? (
-                                          <span className="text-red-500 dark:text-red-400 max-w-[280px] truncate block" title={r.error_message}>
+
+                                      {/* Right info */}
+                                      <div className="text-xs text-right shrink-0 min-w-[140px]">
+                                        {r.status === "sent" && r.sent_at && (
+                                          <span className="text-muted-foreground">
+                                            {new Date(r.sent_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                                          </span>
+                                        )}
+                                        {r.status === "pending" && estimated && (
+                                          <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium">
+                                            <Clock className="h-3 w-3" />
+                                            {formatEstimate(estimated)}
+                                          </span>
+                                        )}
+                                        {r.status === "error" && r.error_message && (
+                                          <span className="text-red-500 dark:text-red-400 max-w-[180px] truncate block" title={r.error_message}>
                                             {r.error_message}
                                           </span>
-                                        ) : r.sent_at ? (
-                                          <span className="text-muted-foreground">
-                                            {new Date(r.sent_at).toLocaleString("pt-BR")}
-                                          </span>
-                                        ) : null}
-                                      </span>
-                                      <div className="flex justify-end">
+                                        )}
+                                      </div>
+
+                                      {/* Force send button — visible on hover */}
+                                      <div className="w-7 shrink-0 flex justify-end">
                                         {canForce && (
                                           <Button
-                                            variant="ghost"
-                                            size="icon"
-                                            className="h-6 w-6 text-muted-foreground hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                                            variant="ghost" size="icon"
+                                            className="h-7 w-7 text-muted-foreground hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 opacity-0 group-hover:opacity-100 transition-opacity"
                                             onClick={() => forceSendRecipient(camp.id, r.id)}
                                             disabled={isSendingThis}
-                                            title="Forçar envio"
+                                            title="Enviar agora"
                                           >
-                                            {isSendingThis
-                                              ? <Loader2 className="h-3 w-3 animate-spin" />
-                                              : <SendHorizontal className="h-3 w-3" />}
+                                            {isSendingThis ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <SendHorizontal className="h-3.5 w-3.5" />}
                                           </Button>
                                         )}
                                       </div>
                                     </div>
                                   );
-                                })}
+                                }); })()}
                               </div>
                             )}
                           </div>
